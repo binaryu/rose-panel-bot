@@ -22,7 +22,7 @@
 </p>
 
 <p>
-  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/mango0114/rose-panel-bot">
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/binaryu/rose-panel-bot">
     <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" />
   </a>
 </p>
@@ -31,7 +31,7 @@
 
 </div>
 
-> **🔒 零数据收集承诺**：本项目 **不收集任何用户数据、不经过作者或任何第三方中转服务器**；所有 Bot Token、配置、小站与访客记录全部保存在**你自己的 Cloudflare Workers 与 KV** 中，代码 100% 开源可审计（除 Telegram 官方 Bot API 外，仅在对应功能开启时请求公开只读的 CAS 黑名单、CF Turnstile 校验，以及站长打开设置时向 GitHub 公开接口检查新版本）。
+> **🔒 零数据收集承诺**：本项目 **不收集任何用户数据、不经过作者或任何第三方中转服务器**；所有 Bot Token、配置、小站与访客记录全部保存在**你自己的 Cloudflare Workers、KV 与 SQLite Durable Object** 中，代码 100% 开源可审计（除 Telegram 官方 Bot API 外，仅在对应功能开启时请求公开只读的 CAS 黑名单、CF Turnstile 校验，以及站长打开设置时向 GitHub 公开接口检查新版本）。
 
 > **🧭 快速上手分流（老手 / 小白各走各的，不绕路！）**：
 > - **⚡ 老手（已有 TG 机器人 Token + Cloudflare 账号）**：直接点上方 **Deploy to Cloudflare**，或把仓库丢给 AI（准备好 `BOT_TOKEN`，等 AI 问你要时贴给它）→ **[查看 1 分钟老手速通](docs/SETUP_GUIDE.md#-老手速通通道已有-bot-token--cloudflare)**
@@ -265,7 +265,7 @@ npx wrangler dev --ip 127.0.0.1 --port 8787 --persist-to ./.wrangler/state --sho
 
 ## 🔄 老用户如何升级到最新版（100% 保留 KV 数据）
 
-> **✅ 无需修改 Cloudflare KV！** 升级只更新代码，你原有的名片、小站、探针、访客记录与通知群绑定都会 **100% 原样保留**（⚠️ 请勿重新点击「Deploy to Cloudflare」按钮，那会新建一个空的 Worker 和 KV）。
+> 本分支使用 `TOPIC_MAP` 保存配置和验证状态，`VISITOR_STORE` 保存访客资料与聊天记录。在已有 Worker 上使用本仓库的 `wrangler.toml` 部署即可创建 SQLite Durable Object。首次打开访客列表时会分页导入旧资料，打开对话或收到消息时会导入该访客的旧聊天记录。保留原 Worker、KV 和 Durable Object 绑定。回退到上游旧代码将只能读到升级前的 KV 聊天记录。
 
 - **🔀 方式 A · GitHub Fork 用户（最简单）**  
   到你的 GitHub Fork 仓库点击 **`Sync fork → Update branch`**（升至 `v1.4.0+` 后也可在小程序 **⚙️ 设置 → 版本更新** 内一键同步），Cloudflare 约 30 秒自动完成重建上线。

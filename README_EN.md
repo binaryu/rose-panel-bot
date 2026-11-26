@@ -22,7 +22,7 @@
 </p>
 
 <p>
-  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/mango0114/rose-panel-bot">
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/binaryu/rose-panel-bot">
     <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" />
   </a>
 </p>
@@ -31,7 +31,9 @@
 
 </div>
 
-> **🔒 Zero Data Collection Promise**: This project **collects zero user data and never relays traffic through the author or any third-party server**. Your Bot Token, settings, sites, and visitor archive live 100% inside **your own Cloudflare Workers & KV** (aside from Telegram Bot API, external requests only occur when enabled for read-only CAS lookups, Cloudflare Turnstile verification, and admin-only GitHub release checks in Settings).
+> **🔒 Zero Data Collection Promise**: This project **collects zero user data and never relays traffic through the author or any third-party server**. Your Bot Token, settings, sites, and visitor archive live 100% inside **your own Cloudflare Workers, KV and SQLite Durable Object** (aside from Telegram Bot API, external requests only occur when enabled for read-only CAS lookups, Cloudflare Turnstile verification, and admin-only GitHub release checks in Settings).
+
+> This fork stores visitor profiles and chats in the SQLite Durable Object bound as `VISITOR_STORE`. Deploy the included Wrangler configuration to the existing Worker and keep its `TOPIC_MAP` KV binding. The first directory listing imports legacy profiles, and each chat imports its history on first use. Older upstream builds can only read the pre-upgrade chat history in KV.
 
 > **🤖 AI-Guided Modular Setup** (works with Antigravity / Claude Code / Codex / Cursor via [AGENTS.md](AGENTS.md)):
 > ```text

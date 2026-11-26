@@ -197,7 +197,7 @@ export async function handleApiRequest(request, env, url, ctx = null) {
       const search = url.searchParams.get('q') || '';
       const filter = url.searchParams.get('filter') || 'all';
       const [data, blockedSpamCount] = await Promise.all([
-        listVisitors(env, { search, filter, limit: 80 }),
+        listVisitors(env, { search, filter, limit: 80, offset: Math.max(0, Number.parseInt(url.searchParams.get('offset'), 10) || 0) }),
         getBlockedSpamCount(env),
       ]);
       return json({ ok: true, ...data, blockedSpamCount });
@@ -217,7 +217,7 @@ export async function handleApiRequest(request, env, url, ctx = null) {
       const uid = historyMatch[1];
       const [detail, history] = await Promise.all([
         getVisitorDetail(env, uid),
-        getVisitorHistory(env, uid),
+        getVisitorHistory(env, uid, url.searchParams.get('poll') !== '1'),
       ]);
       if (!detail) return json({ ok: false, error: '未找到该访客记录' }, 404);
 
@@ -305,9 +305,14 @@ export async function handleApiRequest(request, env, url, ctx = null) {
         text = String(body?.text || '').trim();
       }
 
+      let sent;
       try {
-        const sent = await sendAdminDirectVisitorReply(env, url.origin, uid, { text, photoFile });
-        let signedMessage = sent.message;
+        sent = await sendAdminDirectVisitorReply(env, url.origin, uid, { text, photoFile });
+      } catch (err) {
+        return json({ ok: false, error: err.message || '发送失败' }, 400);
+      }
+      let signedMessage = sent.message;
+      try {
         if (signedMessage?.photoFileId && env.BOT_TOKEN) {
           const fullToken = await signMediaToken(signedMessage.photoFileId, env.BOT_TOKEN, 1800);
           const thumbId = signedMessage.thumbFileId || signedMessage.photoFileId;
@@ -321,10 +326,10 @@ export async function handleApiRequest(request, env, url, ctx = null) {
             thumbUrl: `/api/media/${encodeURIComponent(thumbId)}?exp=${thumbToken.exp}&sig=${thumbToken.sig}`,
           };
         }
-        return json({ ok: true, visitor: sent.visitor, message: signedMessage });
       } catch (err) {
-        return json({ ok: false, error: err.message || '发送失败' }, 400);
+        console.error('Could not sign delivered photo preview', err.message);
       }
+      return json({ ok: true, ...sent, message: signedMessage });
     }
 
     // POST /api/admin/visitors/:userId/recall — recall a sent admin message from inside Mini App chat

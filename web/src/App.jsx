@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
   Globe,
@@ -12,12 +12,8 @@ import {
 } from 'lucide-react';
 import DayNightSlider, { THEME_MODES } from './components/DayNightSlider.jsx';
 import { TicketEmblem } from './components/Emblems.jsx';
-import LeaderboardTab from './components/LeaderboardTab.jsx';
-import ProbeTab from './components/ProbeTab.jsx';
-import SettingsDrawer from './components/SettingsDrawer.jsx';
 import SitesTab from './components/SitesTab.jsx';
 import TicketTab from './components/TicketTab.jsx';
-import VisitorsTab from './components/VisitorsTab.jsx';
 import WhatsNewModal, { SEEN_VERSION_STORAGE_KEY } from './components/WhatsNewModal.jsx';
 import { apiRequest, getDevRole, setDevRole } from './lib/api.js';
 import {
@@ -29,6 +25,15 @@ import {
   onColorSchemeChange,
   syncTelegramChrome,
 } from './lib/telegram.js';
+
+const SettingsDrawer = lazy(() => import('./components/SettingsDrawer.jsx'));
+const VisitorsTab = lazy(() => import('./components/VisitorsTab.jsx'));
+const ProbeTab = lazy(() => import('./components/ProbeTab.jsx'));
+const LeaderboardTab = lazy(() => import('./components/LeaderboardTab.jsx'));
+
+function LoadingSection() {
+  return <div className="card" role="status">正在加载…</div>;
+}
 
 const BOOT_CACHE_PREFIX = 'rose_panel_boot_v1:';
 const THEME_MODE_STORAGE_KEY = 'rose_panel_theme_mode';
@@ -404,70 +409,72 @@ export default function App() {
 
       {/* Main View */}
       <main>
-        {effectiveTab === 'profile' && (
-          <TicketTab
-            data={bootstrap}
-            onNavigate={(tab) => {
-              haptic('light');
-              setActiveTab(tab);
-            }}
-            onOpenVisitor={(visitorId) => {
-              haptic('light');
-              setDeepVisitorId(String(visitorId || ''));
-              setActiveTab('visitors');
-            }}
-            onCheckin={handleCheckin}
-            checkinLoading={checkinLoading}
-            onOpenWhatsNew={() =>
-              setWhatsNewState({ open: true, mode: 'manual', previousVersion: '' })
-            }
-            onToast={showToast}
-          />
-        )}
+        <Suspense fallback={<LoadingSection />}>
+          {effectiveTab === 'profile' && (
+            <TicketTab
+              data={bootstrap}
+              onNavigate={(tab) => {
+                haptic('light');
+                setActiveTab(tab);
+              }}
+              onOpenVisitor={(visitorId) => {
+                haptic('light');
+                setDeepVisitorId(String(visitorId || ''));
+                setActiveTab('visitors');
+              }}
+              onCheckin={handleCheckin}
+              checkinLoading={checkinLoading}
+              onOpenWhatsNew={() =>
+                setWhatsNewState({ open: true, mode: 'manual', previousVersion: '' })
+              }
+              onToast={showToast}
+            />
+          )}
 
-        {effectiveTab === 'sites' && (
-          <SitesTab
-            sites={bootstrap?.config?.sites || []}
-            isAdmin={isAdmin}
-            onOpenSettings={(sec) => setSettingsSection(sec)}
-            onSitesUpdated={(updatedRes) =>
-              setBootstrap((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      config: updatedRes.config,
-                      adminConfig: updatedRes.adminConfig,
-                    }
-                  : prev
-              )
-            }
-            onToast={showToast}
-          />
-        )}
+          {effectiveTab === 'sites' && (
+            <SitesTab
+              sites={bootstrap?.config?.sites || []}
+              isAdmin={isAdmin}
+              onOpenSettings={(sec) => setSettingsSection(sec)}
+              onSitesUpdated={(updatedRes) =>
+                setBootstrap((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        config: updatedRes.config,
+                        adminConfig: updatedRes.adminConfig,
+                      }
+                    : prev
+                )
+              }
+              onToast={showToast}
+            />
+          )}
 
-        {effectiveTab === 'probe' && (
-          <ProbeTab
-            probeConfig={bootstrap?.config?.probe}
-            isAdmin={isAdmin}
-            onOpenSettings={(sec) => setSettingsSection(sec)}
-            onToast={showToast}
-          />
-        )}
+          {effectiveTab === 'probe' && (
+            <ProbeTab
+              probeConfig={bootstrap?.config?.probe}
+              isAdmin={isAdmin}
+              onOpenSettings={(sec) => setSettingsSection(sec)}
+              onToast={showToast}
+            />
+          )}
 
-        {effectiveTab === 'visitors' && isAdmin && (
-          <VisitorsTab
-            initialVisitorId={deepVisitorId}
-            onClearInitial={() => setDeepVisitorId('')}
-            onToast={showToast}
-          />
-        )}
+          {effectiveTab === 'visitors' && isAdmin && (
+            <VisitorsTab
+              initialVisitorId={deepVisitorId}
+              onClearInitial={() => setDeepVisitorId('')}
+              onToast={showToast}
+            />
+          )}
 
-        {effectiveTab === 'leaderboard' && enableCheckin && (
-          <LeaderboardTab
-            currencyName={bootstrap?.config?.community?.currencyName || '积分'}
-            onToast={showToast}
-          />
-        )}
+          {effectiveTab === 'leaderboard' && enableCheckin && (
+            <LeaderboardTab
+              currencyName={bootstrap?.config?.community?.currencyName || '积分'}
+              onToast={showToast}
+            />
+          )}
+        </Suspense>
       </main>
 
       {/* Floating Glass Pill Bottom Dock — auto-hides when only 1 tab is visible */}
@@ -499,28 +506,30 @@ export default function App() {
 
       {/* Admin Visual Settings Drawer */}
       {isAdmin && settingsSection && bootstrap?.adminConfig && (
-        <SettingsDrawer
-          initialSection={settingsSection}
-          adminConfig={bootstrap.adminConfig}
-          appVersion={bootstrap.appVersion}
-          onOpenWhatsNew={() =>
-            setWhatsNewState({ open: true, mode: 'manual', previousVersion: '' })
-          }
-          onClose={() => setSettingsSection(null)}
-          onSaved={(savedRes) => {
-            setBootstrap((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    config: savedRes.config,
-                    adminConfig: savedRes.adminConfig,
-                  }
-                : prev
-            );
-            loadBootstrap();
-          }}
-          onToast={showToast}
-        />
+        <Suspense fallback={<LoadingSection />}>
+          <SettingsDrawer
+            initialSection={settingsSection}
+            adminConfig={bootstrap.adminConfig}
+            appVersion={bootstrap.appVersion}
+            onOpenWhatsNew={() =>
+              setWhatsNewState({ open: true, mode: 'manual', previousVersion: '' })
+            }
+            onClose={() => setSettingsSection(null)}
+            onSaved={(savedRes) => {
+              setBootstrap((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      config: savedRes.config,
+                      adminConfig: savedRes.adminConfig,
+                    }
+                  : prev
+              );
+              loadBootstrap();
+            }}
+            onToast={showToast}
+          />
+        </Suspense>
       )}
 
       {isAdmin && whatsNewState.open && (

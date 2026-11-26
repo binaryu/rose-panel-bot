@@ -1,31 +1,14 @@
-// Visitor profile storage, bidirectional message/photo/link archive & moderation service.
-// 100% compatible with mango0114/telegram_private_chatbot KV schema:
+// Visitor profiles and chat archives migrate from these legacy KV records to SQLite.
+// Moderation flags and thread reverse mappings remain in KV:
 //   user:<uid>     -> JSON { thread_id, closed, ...profileFields }
 //   thread:<tid>   -> "<uid>"
 //   banned:<uid>   -> "1"
 //   verified:<uid> -> "trusted" | "turnstile:v1" | "quiz:v1"
 //   history:<uid>  -> JSON { photos: [], links: [], pmMessageIds: [] }
 
-import { resolveSupergroupId, safeGetJSON, safePutJSON } from './config.js';
+import { resolveSupergroupId, safePutJSON } from './config.js';
 
-const VISITOR_INDEX_KEY = 'visitors:index';
-const VISITOR_MIGRATED_KEY = 'visitors:migrated';
-const VISITOR_BANNED_MIGRATED_KEY = 'visitors:banned_migrated';
-const VISITOR_SUMMARY_CACHE_KEY = 'cache:visitor_summary';
-const VISITOR_SUMMARY_TTL_MS = 10 * 60 * 1000;
-const MAX_PHOTOS = 150;
-const MAX_LINKS = 200;
-const MAX_PM_IDS = 200;
-const MAX_MESSAGES = 60;
-
-export async function invalidateVisitorSummaryCache(env) {
-  if (!env?.TOPIC_MAP) return;
-  try {
-    await env.TOPIC_MAP.delete(VISITOR_SUMMARY_CACHE_KEY);
-  } catch {
-    // Ignore cache invalidation errors
-  }
-}
+import { visitorStore } from './visitor-store.js';
 
 export function formatDisplayName(rec = {}) {
   const full = [rec.first_name, rec.last_name].filter(Boolean).join(' ').trim();
@@ -102,40 +85,19 @@ export function extractPhotoFromMessage(msg = {}) {
 export async function upsertVisitorProfile(env, tgUser, extra = {}) {
   if (!env.TOPIC_MAP || !tgUser?.id) return null;
   const uid = String(tgUser.id);
-  const key = `user:${uid}`;
-  const existing = (await safeGetJSON(env.TOPIC_MAP, key, {})) || {};
   const now = new Date().toISOString();
-
-  const existingTotal = Number(existing.msg_count) || 0;
-  const existingVisitor =
-    existing.visitor_msg_count !== undefined ? Number(existing.visitor_msg_count) || 0 : existingTotal;
-  const existingAdmin = Number(existing.admin_msg_count) || 0;
-
-  const incVisitor = extra.incrementMsg ? 1 : 0;
-  const updated = {
-    ...existing,
-    userId: uid,
-    first_name: tgUser.first_name ?? existing.first_name ?? '',
-    last_name: tgUser.last_name ?? existing.last_name ?? '',
-    username: tgUser.username ?? existing.username ?? '',
-    language_code: tgUser.language_code ?? existing.language_code ?? '',
-    first_seen_at: existing.first_seen_at || now,
-    last_seen_at: extra.touchLastSeen === false ? existing.last_seen_at || now : now,
-    msg_count: existingTotal + incVisitor,
-    visitor_msg_count: existingVisitor + incVisitor,
-    admin_msg_count: existingAdmin,
-    photo_count: Number(existing.photo_count) || 0,
-    link_count: Number(existing.link_count) || 0,
-    last_preview: extra.lastPreview !== undefined ? String(extra.lastPreview).slice(0, 120) : existing.last_preview || '',
-    note: existing.note || '',
-    ...(extra.threadId !== undefined ? { thread_id: extra.threadId } : {}),
-    ...(extra.closed !== undefined ? { closed: extra.closed } : {}),
-  };
-
-  await safePutJSON(env.TOPIC_MAP, key, updated);
-  await addToVisitorIndex(env, uid);
-  await invalidateVisitorSummaryCache(env);
+  const patch = visitorIdentity(tgUser);
+  if (extra.touchLastSeen !== false) patch.last_seen_at = now;
+  if (extra.lastPreview !== undefined) patch.last_preview = String(extra.lastPreview).slice(0, 120);
+  if (extra.threadId !== undefined) patch.thread_id = extra.threadId;
+  if (extra.closed !== undefined) patch.closed = extra.closed;
+  const updated = await visitorStore(env, 'touch', { uid, patch, firstSeen: now, increment: Boolean(extra.incrementMsg) });
   return updated;
+}
+
+export function visitorIdentity(user = {}) {
+  return Object.fromEntries(['first_name', 'last_name', 'username', 'language_code']
+    .filter(key => user[key] != null).map(key => [key, user[key]]));
 }
 
 /**
@@ -153,47 +115,41 @@ export async function recordVisitorExchange(env, userId, msg, options = {}) {
     preview = '',
   } = options;
 
-  const nowIso = new Date().toISOString();
-  const nowMs = Date.now();
-  const historyKey = `history:${uid}`;
-  const history = (await safeGetJSON(env.TOPIC_MAP, historyKey, null)) || {
-    photos: [],
-    links: [],
-    pmMessageIds: [],
-    messages: [],
-  };
-  if (!Array.isArray(history.messages)) history.messages = [];
+  const nowMs = options.at || Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const history = { photos: [], links: [], pmMessageIds: [], messages: [] };
+  const eventId = sender + '_' + (pmMessageId || crypto.randomUUID());
 
   const photo = extractPhotoFromMessage(msg);
   if (photo) {
     history.photos.unshift({
-      id: `p_${nowMs}_${Math.floor(Math.random() * 10000)}`,
+      id: `p_${eventId}`,
       fileId: photo.fileId,
       thumbFileId: photo.thumbFileId,
       caption: photo.caption,
       sender,
       at: nowIso,
     });
-    history.photos = history.photos.slice(0, MAX_PHOTOS);
   }
 
   const urls = extractLinksFromMessage(msg);
   const snippet = String(msg.text || msg.caption || '').trim().slice(0, 90);
   if (urls.length > 0) {
     for (const url of urls) {
-      history.links.unshift({
-        id: `l_${nowMs}_${Math.floor(Math.random() * 10000)}`,
+      history.links.push({
+        id: `l_${eventId}_${history.links.length}`,
         url,
         snippet,
         sender,
         at: nowIso,
       });
     }
-    history.links = history.links.slice(0, MAX_LINKS);
+
   }
 
   const numericPmId = pmMessageId && Number.isFinite(Number(pmMessageId)) ? Number(pmMessageId) : null;
-  const numericTopicId = msg?.message_id && Number.isFinite(Number(msg.message_id)) ? Number(msg.message_id) : null;
+  const topicId = options.topicMessageId ?? (sender === 'admin' ? msg.message_id : null);
+  const numericTopicId = Number(topicId) || null;
 
   if (numericPmId) {
     history.pmMessageIds.unshift({
@@ -202,7 +158,6 @@ export async function recordVisitorExchange(env, userId, msg, options = {}) {
       sender,
       at: nowMs,
     });
-    history.pmMessageIds = history.pmMessageIds.slice(0, MAX_PM_IDS);
   }
 
   const rawMsgText = String(msg?.text || msg?.caption || '').trim();
@@ -218,10 +173,9 @@ export async function recordVisitorExchange(env, userId, msg, options = {}) {
             : ''
     : '';
 
-  let addedMessage = null;
   if (rawMsgText || photo || mediaTag) {
-    addedMessage = {
-      id: `m_${nowMs}_${Math.floor(Math.random() * 10000)}`,
+    history.messages.push({
+      id: `m_${eventId}`,
       sender,
       text: rawMsgText.slice(0, 1500),
       mediaTag,
@@ -230,75 +184,56 @@ export async function recordVisitorExchange(env, userId, msg, options = {}) {
       pmMessageId: numericPmId,
       topicMsgId: numericTopicId,
       at: nowIso,
-    };
-    history.messages.push(addedMessage);
-    if (history.messages.length > MAX_MESSAGES) {
-      history.messages = history.messages.slice(-MAX_MESSAGES);
-    }
+    });
   }
 
-  await safePutJSON(env.TOPIC_MAP, historyKey, history);
-
-  // Sync summary counters onto user:<uid>
-  const userKey = `user:${uid}`;
-  const rec = (await safeGetJSON(env.TOPIC_MAP, userKey, { userId: uid })) || { userId: uid };
-  const prevTotal = Number(rec.msg_count) || 0;
-  const prevVisitor = rec.visitor_msg_count !== undefined ? Number(rec.visitor_msg_count) || 0 : prevTotal;
-  const prevAdmin = Number(rec.admin_msg_count) || 0;
-
-  if (incrementCount) {
-    if (sender === 'admin') {
-      rec.admin_msg_count = prevAdmin + 1;
-      rec.visitor_msg_count = prevVisitor;
-    } else {
-      rec.visitor_msg_count = prevVisitor + 1;
-      rec.admin_msg_count = prevAdmin;
-    }
-    rec.msg_count = rec.visitor_msg_count + rec.admin_msg_count;
-  } else {
-    rec.visitor_msg_count = prevVisitor;
-    rec.admin_msg_count = prevAdmin;
-    rec.msg_count = Math.max(prevTotal, prevVisitor + prevAdmin);
-  }
-
-  rec.photo_count = history.photos.length;
-  rec.link_count = history.links.length;
-  rec.last_seen_at = nowIso;
-  if (preview) {
-    rec.last_preview = sender === 'admin' ? `我：${preview}`.slice(0, 120) : preview.slice(0, 120);
-  }
-
-  await safePutJSON(env.TOPIC_MAP, userKey, rec);
-  await addToVisitorIndex(env, uid);
-  await invalidateVisitorSummaryCache(env);
-
-  return {
-    photoAdded: Boolean(photo),
-    linksAdded: urls.length,
-    photoCount: history.photos.length,
-    linkCount: history.links.length,
-    totalCount: rec.msg_count,
-    message: addedMessage,
-  };
+  const result = await visitorStore(env, 'append', {
+    uid, entries: history, sender, pm: numericPmId, preview, at: nowIso,
+    incrementCount, reopen: options.reopen, identity: sender === 'visitor' ? visitorIdentity(msg.from) : {},
+  });
+  return result;
 }
 
-export async function getVisitorHistory(env, userId) {
+// A Telegram delivery is irreversible. Retry only its archive, using the PM id as the receipt.
+export async function archiveDeliveredExchange(env, uid, msg, options) {
+  const at = Date.now();
+  try {
+    return { ...await recordVisitorExchange(env, uid, msg, { ...options, at }), status: 'saved' };
+  } catch (error) {
+    console.error('Could not archive delivered message', error.message);
+    try {
+      if (!options.pmMessageId) throw new Error('Missing delivery receipt');
+      await safePutJSON(env.TOPIC_MAP, `pending-archive:${uid}:${options.sender}:${options.pmMessageId}`,
+        { msg, options, at }, { expirationTtl: 7 * 86400 });
+      return { status: 'pending' };
+    } catch (queueError) {
+      console.error('Could not queue archive retry', queueError.message);
+      return { status: 'failed' };
+    }
+  }
+}
+
+async function replayPendingArchives(env, uid) {
+  let cursor;
+  do {
+    const page = await env.TOPIC_MAP.list({ prefix: `pending-archive:${uid}:`, cursor, limit: 50 });
+    for (const { name } of page.keys) {
+      const pending = await env.TOPIC_MAP.get(name, { type: 'json' });
+      if (!pending) continue;
+      await recordVisitorExchange(env, uid, pending.msg, { ...pending.options, at: pending.at });
+      await env.TOPIC_MAP.delete(name);
+    }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+}
+
+export async function getVisitorHistory(env, userId, retryPending = true) {
   const uid = String(userId || '');
   if (!env.TOPIC_MAP || !/^\d+$/.test(uid)) {
     return { photos: [], links: [], pmMessageIds: [], messages: [] };
   }
-  const history = (await safeGetJSON(env.TOPIC_MAP, `history:${uid}`, null)) || {
-    photos: [],
-    links: [],
-    pmMessageIds: [],
-    messages: [],
-  };
-  return {
-    photos: Array.isArray(history.photos) ? history.photos : [],
-    links: Array.isArray(history.links) ? history.links : [],
-    pmMessageIds: Array.isArray(history.pmMessageIds) ? history.pmMessageIds : [],
-    messages: Array.isArray(history.messages) ? history.messages : [],
-  };
+  if (retryPending) await replayPendingArchives(env, uid);
+  return visitorStore(env, 'history', { uid });
 }
 
 /**
@@ -313,10 +248,10 @@ export async function clearVisitorHistory(env, userId, mode = 'archive', tgCallF
     throw new Error('Invalid userId');
   }
 
-  const history = await getVisitorHistory(env, uid);
-  const userKey = `user:${uid}`;
-  const rec = (await safeGetJSON(env.TOPIC_MAP, userKey, { userId: uid })) || { userId: uid };
-
+  await replayPendingArchives(env, uid);
+  const { history, threadId } = await visitorStore(env, 'clear', { uid });
+  // Erase the legacy private archive as well. The committed import marker prevents resurrection.
+  await env.TOPIC_MAP.delete(`history:${uid}`);
   let deletedTopic = false;
   let deletedPmCount = 0;
 
@@ -351,8 +286,8 @@ export async function clearVisitorHistory(env, userId, mode = 'archive', tgCallF
 
     // 2. Delete the visitor's entire Forum Topic in admin supergroup (no 48h limit!)
     const supergroupId = await resolveSupergroupId(env);
-    if (rec.thread_id && supergroupId) {
-      const oldThreadId = rec.thread_id;
+    if (threadId && supergroupId) {
+      const oldThreadId = threadId;
       try {
         await tgCallFn(env, 'deleteForumTopic', {
           chat_id: supergroupId,
@@ -362,33 +297,14 @@ export async function clearVisitorHistory(env, userId, mode = 'archive', tgCallF
       } catch {
         // Topic may already be deleted
       }
-      delete rec.thread_id;
+      await visitorStore(env, 'forgetThread', { uid, threadId });
       await env.TOPIC_MAP.delete(`thread:${oldThreadId}`);
     }
   }
 
-  // Always clear KV history index & counters
-  await env.TOPIC_MAP.delete(`history:${uid}`);
-  rec.msg_count = 0;
-  rec.visitor_msg_count = 0;
-  rec.admin_msg_count = 0;
-  rec.photo_count = 0;
-  rec.link_count = 0;
-  rec.last_preview = '';
-  await safePutJSON(env.TOPIC_MAP, userKey, rec);
-  await invalidateVisitorSummaryCache(env);
 
   const visitor = await getVisitorDetail(env, uid);
   return { visitor, deletedTopic, deletedPmCount };
-}
-
-async function addToVisitorIndex(env, uid) {
-  if (!env.TOPIC_MAP) return;
-  const index = (await safeGetJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, [])) || [];
-  const strId = String(uid);
-  const filtered = index.filter((id) => String(id) !== strId);
-  filtered.unshift(strId);
-  await safePutJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, filtered.slice(0, 500));
 }
 
 export async function getVisitorDetail(env, userId, knownSupergroupId = null) {
@@ -396,12 +312,16 @@ export async function getVisitorDetail(env, userId, knownSupergroupId = null) {
   if (!env.TOPIC_MAP) return null;
 
   const [rec, bannedVal, verifiedVal, resolvedGroupId] = await Promise.all([
-    safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null),
+    visitorStore(env, 'profile', { uid }),
     env.TOPIC_MAP.get(`banned:${uid}`),
     env.TOPIC_MAP.get(`verified:${uid}`),
     knownSupergroupId !== null ? Promise.resolve(knownSupergroupId) : resolveSupergroupId(env),
   ]);
 
+  return formatVisitor(uid, rec, bannedVal, verifiedVal, resolvedGroupId);
+}
+
+function formatVisitor(uid, rec, bannedVal, verifiedVal, resolvedGroupId) {
   if (!rec && !bannedVal && !verifiedVal) {
     return null;
   }
@@ -456,72 +376,32 @@ export async function getVisitorDetail(env, userId, knownSupergroupId = null) {
 }
 
 export async function listVisitors(env, options = {}) {
-  const { search = '', filter = 'all', limit = 60 } = options;
+  const { search = '', filter = 'all', limit = 60, offset = 0 } = options;
   if (!env.TOPIC_MAP) {
     return { stats: { total: 0, active: 0, trusted: 0, banned: 0, closed: 0 }, items: [] };
   }
 
-  const [indexedRaw, migrated, bannedMigrated] = await Promise.all([
-    safeGetJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, []),
-    env.TOPIC_MAP.get(VISITOR_MIGRATED_KEY),
-    env.TOPIC_MAP.get(VISITOR_BANNED_MIGRATED_KEY),
-  ]);
-  const indexed = Array.isArray(indexedRaw) ? indexedRaw : [];
-  let idList = Array.from(new Set(indexed.map(String)));
-  const idSet = new Set(idList);
-
-  // Run one-time legacy `user:*` discovery only until migrated, avoiding recurring KV.list quota burn
-  if (!migrated && typeof env.TOPIC_MAP.list === 'function') {
-    try {
-      const listed = await env.TOPIC_MAP.list({ prefix: 'user:', limit: 200 });
-      let discovered = 0;
-      for (const k of listed.keys || []) {
-        const uid = k.name.slice(5);
-        if (/^\d+$/.test(uid) && !idSet.has(uid)) {
-          idSet.add(uid);
-          idList.push(uid);
-          discovered += 1;
-        }
-      }
-      if (discovered > 0) {
-        await safePutJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, idList.slice(0, 500));
-      }
-      await env.TOPIC_MAP.put(VISITOR_MIGRATED_KEY, '1');
-    } catch {
-      // Ignore list failure
-    }
-  }
-
-  // One-time orphan `banned:*` discovery so pre-v1.5.3 honeypot/CAS auto-bans appear in Admin -> Banned for 1-click unban
-  if (!bannedMigrated && typeof env.TOPIC_MAP.list === 'function') {
-    try {
-      const listedBanned = await env.TOPIC_MAP.list({ prefix: 'banned:', limit: 200 });
-      const prepended = [];
-      for (const k of listedBanned.keys || []) {
-        const uid = k.name.slice(7);
-        if (/^\d+$/.test(uid) && !idSet.has(uid)) {
-          idSet.add(uid);
-          prepended.push(uid);
-        }
-      }
-      if (prepended.length > 0) {
-        idList = [...prepended, ...idList].slice(0, 500);
-        await safePutJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, idList);
-      }
-      await env.TOPIC_MAP.put(VISITOR_BANNED_MIGRATED_KEY, '1');
-    } catch {
-      // Ignore list failure
-    }
-  }
-
-  const allIds = idList.slice(0, 120);
   const supergroupId = await resolveSupergroupId(env);
-  const details = (await Promise.all(allIds.map((uid) => getVisitorDetail(env, uid, supergroupId)))).filter(Boolean);
+  const details = [];
+  let after = '';
+  while (true) {
+    const rows = await visitorStore(env, 'directory', { after });
+    if (!rows.length) break;
+    const [banned, verified] = await Promise.all(['banned:', 'verified:'].map(prefix =>
+      env.TOPIC_MAP.get(rows.map(([id]) => prefix + id))
+    ));
+    for (const [id, profile] of rows) {
+      const detail = formatVisitor(id, profile, banned.get('banned:' + id), verified.get('verified:' + id), supergroupId);
+      if (detail) details.push(detail);
+    }
+    if (rows.length < 100) break;
+    after = rows[rows.length - 1][0];
+  }
 
   details.sort((a, b) => {
     const ta = a.last_seen_at ? Date.parse(a.last_seen_at) : 0;
     const tb = b.last_seen_at ? Date.parse(b.last_seen_at) : 0;
-    return tb - ta;
+    return tb - ta || a.userId.localeCompare(b.userId);
   });
 
   const stats = {
@@ -531,16 +411,6 @@ export async function listVisitors(env, options = {}) {
     banned: details.filter((v) => v.isBanned).length,
     closed: details.filter((v) => v.isClosed && !v.isBanned).length,
   };
-
-  // Opportunistically refresh single-key summary cache whenever full listing runs
-  if (!search && filter === 'all') {
-    await safePutJSON(
-      env.TOPIC_MAP,
-      VISITOR_SUMMARY_CACHE_KEY,
-      { stats, recent: details.slice(0, 5), cachedAt: Date.now() },
-      { expirationTtl: 600 }
-    ).catch(() => {});
-  }
 
   const q = String(search || '').trim().toLowerCase();
   const filtered = details.filter((v) => {
@@ -557,27 +427,23 @@ export async function listVisitors(env, options = {}) {
 
   return {
     stats,
-    items: filtered.slice(0, limit),
+    items: filtered.slice(offset, offset + limit),
+    nextOffset: offset + limit < filtered.length ? offset + limit : null,
   };
 }
 
 /**
- * Ultra-fast single-KV-read overview for Admin bootstrap (replaces 100+ per-open KV reads).
+ * Cache the admin overview until the next mutation or the ten-minute expiry.
  * Automatically invalidated whenever a visitor chats or admin moderates a visitor.
  */
 export async function getVisitorOverview(env) {
   if (!env.TOPIC_MAP) {
     return { stats: { total: 0, active: 0, trusted: 0, banned: 0, closed: 0 }, recent: [], cached: false };
   }
-  const cached = await safeGetJSON(env.TOPIC_MAP, VISITOR_SUMMARY_CACHE_KEY, null);
-  if (cached && cached.stats && Date.now() - Number(cached.cachedAt || 0) < VISITOR_SUMMARY_TTL_MS) {
-    return {
-      stats: cached.stats,
-      recent: Array.isArray(cached.recent) ? cached.recent : [],
-      cached: true,
-    };
-  }
+  const { cached, revision } = await visitorStore(env, 'summary');
+  if (cached) return { stats: cached.stats, recent: cached.recent, cached: true };
   const listed = await listVisitors(env, { limit: 5 });
+  await visitorStore(env, 'cacheSummary', { revision, summary: { stats: listed.stats, recent: listed.items } });
   return {
     stats: listed.stats,
     recent: listed.items,
@@ -591,23 +457,17 @@ export async function applyVisitorAction(env, userId, action, payload = {}) {
     throw new Error('Invalid userId');
   }
 
-  const key = `user:${uid}`;
-  const rec = (await safeGetJSON(env.TOPIC_MAP, key, { userId: uid })) || { userId: uid };
-
+  const patch = {};
   switch (action) {
     case 'ban':
       await env.TOPIC_MAP.put(`banned:${uid}`, '1');
-      if (rec.casExempt) {
-        delete rec.casExempt;
-        await safePutJSON(env.TOPIC_MAP, key, rec);
-      }
+      patch.casExempt = false;
       break;
     case 'unban':
       await env.TOPIC_MAP.delete(`banned:${uid}`);
       await env.TOPIC_MAP.delete(`verify_cool:${uid}`);
       await env.TOPIC_MAP.delete(`verify_cool_hint:${uid}`);
-      rec.casExempt = true;
-      await safePutJSON(env.TOPIC_MAP, key, rec);
+      patch.casExempt = true;
       break;
     case 'trust':
       await env.TOPIC_MAP.delete(`banned:${uid}`);
@@ -623,23 +483,19 @@ export async function applyVisitorAction(env, userId, action, payload = {}) {
       await env.TOPIC_MAP.put(`needs_verify:${uid}`, '1', { expirationTtl: 600 });
       break;
     case 'close':
-      rec.closed = true;
-      await safePutJSON(env.TOPIC_MAP, key, rec);
+      patch.closed = true;
       break;
     case 'open':
-      rec.closed = false;
-      await safePutJSON(env.TOPIC_MAP, key, rec);
+      patch.closed = false;
       break;
     case 'note':
-      rec.note = String(payload.note || '').slice(0, 300);
-      await safePutJSON(env.TOPIC_MAP, key, rec);
+      patch.note = String(payload.note || '').slice(0, 300);
       break;
     default:
       throw new Error(`Unsupported action: ${action}`);
   }
 
-  await addToVisitorIndex(env, uid);
-  await invalidateVisitorSummaryCache(env);
+  await visitorStore(env, 'touch', { uid, patch });
   return await getVisitorDetail(env, uid);
 }
 
@@ -658,13 +514,7 @@ export async function recallAdminVisitorMessage(
   if (!env.TOPIC_MAP || !/^\d+$/.test(uid) || typeof tgCallFn !== 'function') {
     return { ok: false, error: '参数无效' };
   }
-  const historyKey = `history:${uid}`;
-  const history = (await safeGetJSON(env.TOPIC_MAP, historyKey, null)) || {
-    photos: [],
-    links: [],
-    pmMessageIds: [],
-    messages: [],
-  };
+  const history = await getVisitorHistory(env, uid);
   const list = Array.isArray(history.pmMessageIds) ? history.pmMessageIds : [];
   const idx = explicitPmMessageId
     ? list.findIndex((m) => Number(m?.id) === Number(explicitPmMessageId) && m?.sender !== 'visitor')
@@ -702,43 +552,6 @@ export async function recallAdminVisitorMessage(
     }
   }
 
-  // Re-read after the (slow) Telegram round-trips so messages archived concurrently by the webhook
-  // are not overwritten by the stale snapshot taken above.
-  const fresh = (await safeGetJSON(env.TOPIC_MAP, historyKey, null)) || history;
-  const targetId = Number(target.id);
-  const freshMessages = Array.isArray(fresh.messages) ? fresh.messages : [];
-  const recalledEntry = freshMessages.find(
-    (m) => Number(m?.pmMessageId) === targetId && m?.sender !== 'visitor'
-  );
-
-  fresh.pmMessageIds = (Array.isArray(fresh.pmMessageIds) ? fresh.pmMessageIds : []).filter(
-    (m) => !(Number(m?.id) === targetId && m?.sender !== 'visitor')
-  );
-  fresh.messages = freshMessages.filter((m) => !(Number(m?.pmMessageId) === targetId && m?.sender !== 'visitor'));
-
-  // Drop the recalled photo / links from the archive too, so the gallery doesn't keep serving
-  // signed URLs for content the visitor can no longer see.
-  if (recalledEntry) {
-    if (Array.isArray(fresh.photos) && recalledEntry.photoFileId) {
-      fresh.photos = fresh.photos.filter(
-        (p) => !(p?.sender === 'admin' && p?.fileId === recalledEntry.photoFileId && p?.at === recalledEntry.at)
-      );
-    }
-    if (Array.isArray(fresh.links)) {
-      fresh.links = fresh.links.filter((l) => !(l?.sender === 'admin' && l?.at === recalledEntry.at));
-    }
-  }
-  await safePutJSON(env.TOPIC_MAP, historyKey, fresh);
-
-  if (recalledEntry) {
-    const userKey = `user:${uid}`;
-    const rec = await safeGetJSON(env.TOPIC_MAP, userKey, null);
-    if (rec) {
-      rec.photo_count = Array.isArray(fresh.photos) ? fresh.photos.length : 0;
-      rec.link_count = Array.isArray(fresh.links) ? fresh.links.length : 0;
-      await safePutJSON(env.TOPIC_MAP, userKey, rec);
-      await invalidateVisitorSummaryCache(env);
-    }
-  }
+  await visitorStore(env, 'recall', { uid, pm: Number(target.id) });
   return { ok: true, deletedPmMessageId: target.id };
 }

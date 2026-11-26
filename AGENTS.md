@@ -56,7 +56,7 @@ After deploying, remind or assist the user with these 3 final steps:
 
 When a user asks you to **upgrade / overwrite an existing RosePanel Bot deployment** to the latest upstream release (`https://github.com/mango0114/rose-panel-bot`):
 
-1. **NEVER click "Deploy to Cloudflare" again, NEVER recreate or wipe `TOPIC_MAP` KV, NEVER recreate the Telegram Bot, and NEVER overwrite existing Secrets (`BOT_TOKEN`, `WEBHOOK_SECRET`, etc.).** All existing profile settings, sites, probe config, visitor history, and verification records live in `TOPIC_MAP` KV and are 100% preserved across code upgrades.
+1. **NEVER click "Deploy to Cloudflare" again, NEVER recreate or wipe `TOPIC_MAP` KV, NEVER recreate the Telegram Bot, and NEVER overwrite existing Secrets (`BOT_TOKEN`, `WEBHOOK_SECRET`, etc.).** Keep the `VISITOR_STORE` SQLite Durable Object binding and its Wrangler migration. This fork imports old profiles and chat archives from KV and writes new visitor data to that object.
 2. **Identify how the user deployed**:
    - **GitHub Repo connected to Cloudflare Workers Builds (Fork or Deploy-button copy — PREFERRED path)**: Merge `upstream/main` (`https://github.com/mango0114/rose-panel-bot.git`) into the user's own GitHub repository (`git fetch upstream && git merge upstream/main --allow-unrelated-histories`) and `git push origin main` so Cloudflare Workers Builds automatically rebuilds & deploys the existing Worker with all existing bindings intact.
    - **Direct `wrangler` CLI deploy (only when not Git-connected)**: First verify the existing Worker `name` and existing `TOPIC_MAP` KV `id` in `wrangler.toml` match the user's live Cloudflare Worker so you NEVER accidentally deploy a duplicate empty Worker. Then run `npm install && npm run build && npx wrangler deploy --keep-vars`.
@@ -72,7 +72,7 @@ When a user asks you to **upgrade / overwrite an existing RosePanel Bot deployme
 - `src/worker/auth.js` — Telegram Mini App `initData` HMAC-SHA256 verification & signed private media tokens.
 - `src/worker/antispam.js` — 4-layer shield: CAS blacklist (`api.cas.chat`), Unicode de-obfuscation, unverified media/link/forward risk scoring, spam counter.
 - `src/worker/bot.js` — Webhook router for PM forwarding, 4-mode verification (Sticker Quiz / Emoji / Quiz / Turnstile), admin `/set` (alias `/setbadge`) & `/add` (alias `/addverify`), group `/checkin` & `/rank`.
-- `src/worker/visitors.js` — KV-compatible visitor profiles, bidirectional photo/link archive, and two-mode history clear.
+- `src/worker/visitors.js` — visitor directory and moderation, backed by `visitor-store.js` for transactional chat archives and legacy KV import.
 - `src/worker/komari.js` — Pluggable probe module: `PROBE_PROVIDERS` registry (`komari`, `nezha`, `nodeget`, `json`) + `normalizeNodeMetrics`. Add new probe providers here.
 - `src/worker/updater.js` & `src/worker/version.js` — Admin-only GitHub latest release checker (6h KV cache) & optional Fork `merge-upstream` 1-click syncer.
 - `web/src/` — React 19 + Vite Mini App frontend (`TicketTab`, `SitesTab`, `ProbeTab`, `VisitorsTab`, `LeaderboardTab`, `SettingsDrawer`).

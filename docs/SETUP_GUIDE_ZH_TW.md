@@ -55,7 +55,7 @@ flowchart TD
 ```
 
 ### 方案 B · 🖱️ 一鍵點按鈕手動上線（4 步搞定）
-1. 點擊 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/mango0114/rose-panel-bot)（Build：`npm run build`，Deploy：`npx wrangler deploy`）。
+1. 點擊 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/binaryu/rose-panel-bot)（Build：`npm run build`，Deploy：`npx wrangler deploy`）。
 2. 在 Worker **Settings → Variables & Bindings** 確認綁定了 `TOPIC_MAP` KV，並填入 4 個核心變數：
    - `BOT_TOKEN`（Secret）· `WEBHOOK_SECRET`（Secret，任意隨機字串）· `ADMIN_IDS`（你的數字 UID）· `BOT_USERNAME`（不含 `@`）。
 3. 瀏覽器開啟 `https://<你的網域>/setup?secret=<WEBHOOK_SECRET>`，看到 `"ok": true` 即啟用成功。
@@ -87,7 +87,7 @@ flowchart TD
 1. 免費註冊登入 [GitHub](https://github.com/) 和 [Cloudflare](https://dash.cloudflare.com/)（Cloudflare Workers 免費額度完全夠個人永久使用）。
 2. **如果你有 AI 助手（最省心）**：現在你已經拿到 `BOT_TOKEN` 和 `ADMIN_IDS` 了，直接跳回上面的 **[方案 A · 交給 AI 助手全自動部署](#方案-a--交給-ai-助手全自動部署推薦)**，AI 會帶你走完剩下全部步驟！
 3. **自己動手點網頁部署**：
-   - 點擊一鍵部署按鈕：[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/mango0114/rose-panel-bot)
+   - 點擊一鍵部署按鈕：[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/binaryu/rose-panel-bot)
    - 建置參數保持預設（Build：`npm run build`，Deploy：`npx wrangler deploy`），點 **Save and Deploy** 等待約 30 秒。
    - 進入 Worker 的 **Settings → Variables & Bindings**：
      - 確認已綁定名為 `TOPIC_MAP` 的 KV Namespace（沒有就新建一個 KV 並綁定命名為 `TOPIC_MAP`）；

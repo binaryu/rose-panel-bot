@@ -33,3 +33,11 @@ ENABLE_CHECKIN = "false"
 
 [previews.vars]
 ENABLE_CHECKIN = "false"
+
+[[durable_objects.bindings]]
+name = "VISITOR_STORE"
+class_name = "VisitorStore"
+
+[[migrations]]
+tag = "v1-visitor-store"
+new_sqlite_classes = ["VisitorStore"]

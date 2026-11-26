@@ -1,5 +1,6 @@
 // Main Cloudflare Worker Entrypoint for RosePanel Bot
 
+export { VisitorStore } from './visitor-store.js';
 import { handleApiRequest } from './api.js';
 import { parseAdminIds } from './auth.js';
 import {
@@ -122,7 +123,9 @@ export default {
         ok: true,
         service: 'rose-panel-bot',
         hasToken: Boolean(env.BOT_TOKEN),
+        hasWebhookSecret: Boolean(env.WEBHOOK_SECRET),
         hasKv: Boolean(env.TOPIC_MAP),
+        hasVisitorStore: Boolean(env.VISITOR_STORE),
         hasSupergroup: Boolean(supergroupId),
       });
     }
@@ -182,11 +185,10 @@ export default {
     if ((url.pathname === '/webhook' || url.pathname === '/') && request.method === 'POST') {
       // Always verify the secret token on BOTH paths so legacy root `POST /`
       // can never be abused as an unauthenticated side door for forged updates.
-      if (env.WEBHOOK_SECRET) {
-        const tokenHeader = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
-        if (!timingSafeEqualStr(tokenHeader, env.WEBHOOK_SECRET)) {
-          return new Response('Unauthorized', { status: 401 });
-        }
+      if (!env.WEBHOOK_SECRET) return new Response('Webhook is not configured', { status: 503 });
+      const tokenHeader = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+      if (!timingSafeEqualStr(tokenHeader, env.WEBHOOK_SECRET)) {
+        return new Response('Unauthorized', { status: 401 });
       }
 
       let update;

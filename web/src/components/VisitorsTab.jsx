@@ -36,6 +36,8 @@ const STATUS_META = {
 };
 
 export default function VisitorsTab({ initialVisitorId = '', onClearInitial, onToast }) {
+  const listSequence = useRef(0);
+  const [nextOffset, setNextOffset] = useState(null);
   const [visitors, setVisitors] = useState([]);
   const [stats, setStats] = useState({ total: 0, active: 0, trusted: 0, banned: 0, closed: 0 });
   const [blockedSpamCount, setBlockedSpamCount] = useState(0);
@@ -68,26 +70,34 @@ export default function VisitorsTab({ initialVisitorId = '', onClearInitial, onT
   const historySeqRef = useRef(0);
   const historyInFlightRef = useRef(0);
 
-  const loadList = async (q = search, f = filter) => {
+  const loadList = async (q = search, f = filter, offset = 0) => {
+    const seq = ++listSequence.current;
     try {
       setLoading(true);
       const params = new URLSearchParams();
+      if (offset) params.set('offset', String(offset));
       if (q) params.set('q', q);
       if (f && f !== 'all') params.set('filter', f);
       const res = await apiRequest(`/api/admin/visitors?${params.toString()}`);
-      setVisitors(res.items || []);
+      if (seq !== listSequence.current) return;
+      setNextOffset(res.nextOffset ?? null);
+      setVisitors(prev => offset
+        ? [...new Map([...prev, ...res.items].map(v => [v.userId, v])).values()]
+        : res.items || []);
       setStats(res.stats || stats);
       if (typeof res.blockedSpamCount === 'number') {
         setBlockedSpamCount(res.blockedSpamCount);
       }
     } catch (err) {
-      onToast(err.message);
+      if (seq === listSequence.current) onToast(err.message);
     } finally {
-      setLoading(false);
+      if (seq === listSequence.current) setLoading(false);
     }
   };
 
   useEffect(() => {
+    ++listSequence.current;
+    setNextOffset(null);
     const timer = setTimeout(() => loadList(search, filter), 160);
     return () => clearTimeout(timer);
   }, [search, filter]);
@@ -99,7 +109,7 @@ export default function VisitorsTab({ initialVisitorId = '', onClearInitial, onT
     historyInFlightRef.current += 1;
     try {
       if (!silent) setHistoryLoading(true);
-      const res = await apiRequest(`/api/admin/visitors/${encodeURIComponent(targetUid)}/history`);
+      const res = await apiRequest(`/api/admin/visitors/${encodeURIComponent(targetUid)}/history${silent ? '?poll=1' : ''}`);
       // Drop responses for a visitor the admin already switched away from, or superseded by a newer load/mutation
       if (seq !== historySeqRef.current || activeUidRef.current !== targetUid) return;
       setHistoryData({
@@ -195,6 +205,9 @@ export default function VisitorsTab({ initialVisitorId = '', onClearInitial, onT
       if (activeUidRef.current !== uid) return;
       setReplyText('');
       clearReplyPhoto();
+      if (res.delivery?.archive === 'pending') onToast('已发给访客，聊天记录将在打开对话时补同步');
+      else if (res.delivery?.archive === 'failed') onToast('已发给访客，但聊天记录保存失败，请勿重发');
+      else if (res.delivery?.mirror === 'failed') onToast('已发给访客，管理群副本发送失败');
       if (res.visitor) setActiveVisitor(res.visitor);
       if (res.message) {
         setHistoryData((prev) => {
@@ -476,6 +489,12 @@ export default function VisitorsTab({ initialVisitorId = '', onClearInitial, onT
             );
           })}
         </div>
+      )}
+
+      {nextOffset !== null && (
+        <button className="btn" disabled={loading} onClick={() => loadList(search, filter, nextOffset)}>
+          加载更多访客
+        </button>
       )}
 
       {/* Visitor Profile, Photos Gallery, Links List & Moderation Bottom Sheet */}

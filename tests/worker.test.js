@@ -1,3 +1,4 @@
+import { visitorBindings } from './visitor-bindings.js';
 import { describe, expect, it, vi } from 'vitest';
 import { assessIncomingRisk, checkCasBlacklist, normalizeAntiSpamText } from '../src/worker/antispam.js';
 import { signMediaToken, verifyMediaToken, verifyTelegramInitData } from '../src/worker/auth.js';
@@ -7,6 +8,7 @@ import {
   generateInlineChallenge,
   generateStickerChallenge,
   handleTelegramUpdate,
+  sendAdminDirectVisitorReply,
   matchKeywordReply,
   parseStickerQuizInput,
 } from '../src/worker/bot.js';
@@ -34,6 +36,7 @@ import {
   getVisitorOverview,
   listVisitors,
   recordVisitorExchange,
+  recallAdminVisitorMessage,
   upsertVisitorProfile,
 } from '../src/worker/visitors.js';
 
@@ -43,6 +46,7 @@ function createMemoryKV() {
   return {
     store,
     async get(key, opts) {
+      if (Array.isArray(key)) return new Map(key.map(k => [k, store.get(k) ?? null]));
       if (!store.has(key)) return null;
       const raw = store.get(key);
       if (opts === 'json' || opts?.type === 'json') {
@@ -56,13 +60,10 @@ function createMemoryKV() {
     async delete(key) {
       store.delete(key);
     },
-    async list({ prefix = '', limit = 1000 } = {}) {
-      const keys = [];
-      for (const name of store.keys()) {
-        if (name.startsWith(prefix)) keys.push({ name });
-        if (keys.length >= limit) break;
-      }
-      return { keys, list_complete: true };
+    async list({ prefix = '', limit = 1000, cursor } = {}) {
+      const names = [...store.keys()].filter(name => name.startsWith(prefix) && (!cursor || name > cursor)).sort();
+      const page = names.slice(0, limit);
+      return { keys: page.map(name => ({ name })), list_complete: page.length === names.length, cursor: page.at(-1) };
     },
   };
 }
@@ -151,7 +152,7 @@ describe('Telegram Mini App initData verification', () => {
 
 describe('Group check-in, streaks, levels and badges', () => {
   it('handles daily check-in idempotency, streaks, early bird badge, and leaderboard', async () => {
-    const env = { TOPIC_MAP: createMemoryKV() };
+    const env = { ...visitorBindings(createMemoryKV()) };
     const cfg = { ...DEFAULT_CONFIG.community, enableCheckin: true, dailyMinPoints: 20, dailyMaxPoints: 20, streakStepBonus: 5 };
     const user = { id: 55501, first_name: 'Alice', username: 'alice_tg' };
 
@@ -197,7 +198,7 @@ describe('Group check-in, streaks, levels and badges', () => {
 describe('Visitor profiles & moderation (telegram_private_chatbot KV compatibility)', () => {
   it('reads legacy KV keys, supports ban/unban/trust/close/note and filtering', async () => {
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv, SUPERGROUP_ID: '-1001234567890' };
+    const env = { ...visitorBindings(kv), SUPERGROUP_ID: '-1001234567890' };
 
     // Simulate a legacy user key created by telegram_private_chatbot v5.3
     await kv.put('user:77701', JSON.stringify({ thread_id: 42, closed: false }));
@@ -331,7 +332,7 @@ describe('Komari probe adapter', () => {
     globalThis.fetch = mockFetch;
 
     try {
-      const env = { TOPIC_MAP: createMemoryKV() };
+      const env = { ...visitorBindings(createMemoryKV()) };
       const res = await fetchKomariStatus(env, {
         ...DEFAULT_CONFIG.probe,
         url: 'https://probe.example.com',
@@ -346,7 +347,7 @@ describe('Komari probe adapter', () => {
   });
 
   it('returns demo nodes when demoMode is enabled without URL', async () => {
-    const env = { TOPIC_MAP: createMemoryKV() };
+    const env = { ...visitorBindings(createMemoryKV()) };
     const status = await fetchKomariStatus(env, { ...DEFAULT_CONFIG.probe, demoMode: true, url: '' });
     expect(status.configured).toBe(true);
     expect(status.demo).toBe(true);
@@ -388,7 +389,7 @@ describe('Komari probe adapter', () => {
     });
 
     try {
-      const env = { TOPIC_MAP: createMemoryKV() };
+      const env = { ...visitorBindings(createMemoryKV()) };
       const res = await fetchKomariStatus(env, {
         ...DEFAULT_CONFIG.probe,
         url: 'https://probe.example.com',
@@ -408,8 +409,9 @@ describe('Worker API authorization & config masking', () => {
 
   it('blocks non-admin access to admin endpoints and allows admin config update with secret preservation', async () => {
     const env = {
-      TOPIC_MAP: createMemoryKV(),
+      ...visitorBindings(createMemoryKV()),
       BOT_TOKEN: token,
+      BOT_USERNAME: 'offline_fixture_bot',
       ADMIN_IDS: '10001',
     };
 
@@ -471,7 +473,7 @@ describe('Worker API authorization & config masking', () => {
 
   it('strictly hides private sites from non-admin visitors while letting admin toggle visibility', async () => {
     const env = {
-      TOPIC_MAP: createMemoryKV(),
+      ...visitorBindings(createMemoryKV()),
       BOT_TOKEN: token,
       ADMIN_IDS: '10001',
     };
@@ -613,7 +615,7 @@ describe('Visitor bidirectional archive, signed media proxy & clear history', ()
   it('extracts photos & links from both directions, signs media tokens, and clears archive/full topic', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '111222:MEDIA_TEST_SECRET',
       SUPERGROUP_ID: '-100999888',
       ADMIN_IDS: '10001',
@@ -767,7 +769,7 @@ describe('4-Layer Intelligent Anti-Spam Shield', () => {
 
   it('checks CAS blacklist with KV caching and fails open on network errors', async () => {
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv };
+    const env = { ...visitorBindings(kv) };
 
     const spamFetch = vi.fn(async () =>
       new Response(JSON.stringify({ ok: true, result: { offenses: 3 } }), { status: 200 })
@@ -795,7 +797,7 @@ describe('One-click /bind & /unbind Forum Inbox binding', () => {
   it('allows authorized admin to bind and unbind a Forum supergroup while blocking strangers', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '123456:BIND_TEST_TOKEN',
       ADMIN_IDS: '10001',
     };
@@ -877,7 +879,7 @@ describe('One-click /bind & /unbind Forum Inbox binding', () => {
 
 describe('Security hardening: webhook secret, /setup guard & DEV_PREVIEW scope', () => {
   const baseEnv = () => ({
-    TOPIC_MAP: createMemoryKV(),
+    ...visitorBindings(createMemoryKV()),
     BOT_TOKEN: '987654:UNIT_TEST_BOT_TOKEN',
     ADMIN_IDS: '10001',
     WEBHOOK_SECRET: 'unit-test-secret',
@@ -980,7 +982,7 @@ function createMockWebSocket(onSend) {
 }
 
 describe('Pluggable probe providers (Nezha v1 WS/REST & v0, NodeGet, generic JSON)', () => {
-  const env = () => ({ TOPIC_MAP: createMemoryKV() });
+  const env = () => ({ ...visitorBindings(createMemoryKV()) });
 
   it('fetches public Nezha v1 dashboards over /api/v1/ws/server without a token and converts country codes to flags', async () => {
     const origFetch = globalThis.fetch;
@@ -1171,7 +1173,7 @@ describe('Pluggable probe providers (Nezha v1 WS/REST & v0, NodeGet, generic JSO
 
   it('auto-detects generic JSON probes, isolates KV cache by provider, and rejects empty URL test', async () => {
     const kv = createMemoryKV();
-    const testEnv = { TOPIC_MAP: kv, BOT_TOKEN: '123:ABC', ADMIN_IDS: '10001', DEV_PREVIEW: 'true' };
+    const testEnv = { ...visitorBindings(kv), BOT_TOKEN: '123:ABC', ADMIN_IDS: '10001', DEV_PREVIEW: 'true' };
     const origFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async () =>
       new Response(
@@ -1220,7 +1222,7 @@ describe('In-app version checker (Scheme A) & optional Fork syncer (Scheme B)', 
 
   it('checks latest GitHub release with 6h KV caching and supports forceRefresh', async () => {
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv };
+    const env = { ...visitorBindings(kv) };
     const origFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (url) => {
       expect(String(url)).toBe('https://api.github.com/repos/mango0114/rose-panel-bot/releases/latest');
@@ -1259,7 +1261,7 @@ describe('In-app version checker (Scheme A) & optional Fork syncer (Scheme B)', 
 
   it('falls back to raw package.json on GitHub 403/429 rate limits and caches errors for 30 min', async () => {
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv };
+    const env = { ...visitorBindings(kv) };
     const origFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (url) => {
       if (String(url).includes('api.github.com')) {
@@ -1297,7 +1299,7 @@ describe('In-app version checker (Scheme A) & optional Fork syncer (Scheme B)', 
   it('never writes env GITHUB_UPDATE_TOKEN into KV on savePanelConfig and returns clear 422 message for non-fork copies', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '123:ENV_TOK_TEST',
       ADMIN_IDS: '10001',
       DEV_PREVIEW: 'true',
@@ -1346,7 +1348,7 @@ describe('In-app version checker (Scheme A) & optional Fork syncer (Scheme B)', 
   it('validates fork repo strictly, syncs via GitHub merge-upstream, and masks/isolates token in API', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '123:UPD_TEST',
       ADMIN_IDS: '10001',
       DEV_PREVIEW: 'true',
@@ -1415,7 +1417,7 @@ describe('Privacy-safe 3-way owner/bot card avatar proxy (/api/avatar/owner)', (
   it('defaults to bot avatar (ignoring client query overrides), switches to owner avatar when configured, and preserves legacy custom avatarUrl', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '555000:AVATAR_TEST_TOKEN',
       ADMIN_IDS: '999888',
     };
@@ -1467,7 +1469,7 @@ describe('Topic visitor profile card clickable mention & optional avatar photo m
   it('links visitor display name via tg://user?id= and sends compact text card by default', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '777000:CARD_TEST_TOKEN',
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100999888',
@@ -1516,7 +1518,7 @@ describe('Topic visitor profile card clickable mention & optional avatar photo m
   it('sends photo visitor card when enabled, falls back when avatar hidden, and edits caption on moderation button', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '777000:CARD_TEST_TOKEN',
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100999888',
@@ -1623,7 +1625,7 @@ describe('Configurable /start verification-first flow & panel button visibility'
   it('immediately triggers verification on stranger /start, prompts to chat after passing, and honors welcome/panel toggles', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '888000:WELCOME_TEST_TOKEN',
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100999888',
@@ -1728,7 +1730,7 @@ describe('Auto-reply & keyword reply engine', () => {
   it('replies to verified visitors via keyword rules (with optional silent no-forward) and enforces general auto-reply cooldown', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '999000:AUTOREPLY_TEST_TOKEN',
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100777666',
@@ -1827,7 +1829,7 @@ describe('Auto-reply & keyword reply engine', () => {
   it('never triggers keyword or general auto-reply for unverified strangers before verification passes', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '999000:AUTOREPLY_TEST_TOKEN',
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100777666',
@@ -1935,7 +1937,7 @@ describe('v1.5.0 edge cases: caption limits, fallbacks, welcome toggles & pendin
 
   it('sends a photo card when a brand-new visitor topic is created', async () => {
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv, BOT_TOKEN: '999000:EDGE', ADMIN_IDS: '10001', SUPERGROUP_ID: '-100777' };
+    const env = { ...visitorBindings(kv), BOT_TOKEN: '999000:EDGE', ADMIN_IDS: '10001', SUPERGROUP_ID: '-100777' };
     await savePanelConfig(env, {
       pmBot: { showVisitorAvatarInCard: true, verificationMode: 'off', enableCasCheck: false },
     });
@@ -1966,7 +1968,7 @@ describe('v1.5.0 edge cases: caption limits, fallbacks, welcome toggles & pendin
 
   it('falls back to a text card when sendPhoto fails, and to editMessageReplyMarkup when a caption edit fails', async () => {
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv, BOT_TOKEN: '999000:EDGE', ADMIN_IDS: '10001', SUPERGROUP_ID: '-100777' };
+    const env = { ...visitorBindings(kv), BOT_TOKEN: '999000:EDGE', ADMIN_IDS: '10001', SUPERGROUP_ID: '-100777' };
     await savePanelConfig(env, { pmBot: { showVisitorAvatarInCard: true } });
     await upsertVisitorProfile(env, { id: 717171, first_name: 'Carol' }, { threadId: 55, incrementMsg: false });
     await kv.put('thread:55', '717171');
@@ -2017,7 +2019,7 @@ describe('v1.5.0 edge cases: caption limits, fallbacks, welcome toggles & pendin
 
   it('honors the welcome toggles before a notification group is bound, and handles /start with a payload', async () => {
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv, BOT_TOKEN: '999000:EDGE', ADMIN_IDS: '10001' };
+    const env = { ...visitorBindings(kv), BOT_TOKEN: '999000:EDGE', ADMIN_IDS: '10001' };
     const { calls, fetchMock } = mockTelegram();
     const privateMsg = (text) => ({
       message: { message_id: 3, from: { id: 818181, first_name: 'Dan' }, chat: { id: 818181, type: 'private' }, text },
@@ -2043,7 +2045,7 @@ describe('v1.5.0 edge cases: caption limits, fallbacks, welcome toggles & pendin
 
   it('does not match keyword rules against the placeholder preview of replayed media messages', async () => {
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv, BOT_TOKEN: '999000:EDGE', ADMIN_IDS: '10001', SUPERGROUP_ID: '-100777' };
+    const env = { ...visitorBindings(kv), BOT_TOKEN: '999000:EDGE', ADMIN_IDS: '10001', SUPERGROUP_ID: '-100777' };
     await savePanelConfig(env, {
       pmBot: {
         keywordReplies: [{ keywords: '图片', reply: '图片请发原图哦', matchMode: 'contains', forwardToAdmin: false }],
@@ -2083,7 +2085,7 @@ describe('Card labels cleanup (labelsRev 2)', () => {
     expect('showCardName' in DEFAULT_CONFIG.profile).toBe(false);
 
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv, BOT_TOKEN: '123:LABELS', ADMIN_IDS: '10001' };
+    const env = { ...visitorBindings(kv), BOT_TOKEN: '123:LABELS', ADMIN_IDS: '10001' };
 
     // Config saved by an older version still carries the shipped defaults verbatim
     await kv.put(
@@ -2115,7 +2117,7 @@ describe('Honeypot / CAS auto-ban visibility & unban cooldown clearing', () => {
   it('defaults honeypot click to temporary cooldown (preventing permanent lockout) with single-shot cooldown reminder', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '555111:HONEYPOT_TEST_TOKEN',
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100888999',
@@ -2187,7 +2189,7 @@ describe('Honeypot / CAS auto-ban visibility & unban cooldown clearing', () => {
   it('supports strict honeypot ban mode, recovers pre-v1.5.3 orphan banned:* keys, and prevents CAS re-ban after manual unban', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '555111:HONEYPOT_TEST_TOKEN',
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100888999',
@@ -2268,7 +2270,7 @@ describe('v1.6.0: Mini App PM wake-up, Bot surface sync, legacy social cleanup, 
   it('cleans legacy non-clickable TG social row once while preserving custom socials', async () => {
     expect(DEFAULT_CONFIG.profile.socials).toHaveLength(1);
     const kv = createMemoryKV();
-    const env = { TOPIC_MAP: kv, BOT_TOKEN: '123:SOC', ADMIN_IDS: '10001' };
+    const env = { ...visitorBindings(kv), BOT_TOKEN: '123:SOC', ADMIN_IDS: '10001' };
 
     await kv.put(
       'config:panel',
@@ -2290,7 +2292,7 @@ describe('v1.6.0: Mini App PM wake-up, Bot surface sync, legacy social cleanup, 
     const kv = createMemoryKV();
     const botToken = '777888:SURFACE_TEST_TOKEN';
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: botToken,
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100555666',
@@ -2456,7 +2458,7 @@ describe('v1.6.0 review fixes: challenge refresh cannot reset failures, rate lim
   it('keeps failure count, queued messages and Turnstile escalation when /start re-issues a challenge', async () => {
     const kv = createMemoryKV();
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: '555:REFRESH',
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100123',
@@ -2498,7 +2500,7 @@ describe('v1.6.0 review fixes: challenge refresh cannot reset failures, rate lim
   it('caps repeated /start challenges and Mini App PM wake-ups per user', async () => {
     const kv = createMemoryKV();
     const botToken = '556:LIMITS';
-    const env = { TOPIC_MAP: kv, BOT_TOKEN: botToken, ADMIN_IDS: '10001', SUPERGROUP_ID: '-100124' };
+    const env = { ...visitorBindings(kv), BOT_TOKEN: botToken, ADMIN_IDS: '10001', SUPERGROUP_ID: '-100124' };
     const { calls, fetchMock } = mockTg();
 
     await withFetch(fetchMock, async () => {
@@ -2531,7 +2533,7 @@ describe('v1.6.0 review fixes: challenge refresh cannot reset failures, rate lim
   it('caches the bot @username in the same KV write as the owner settings save', async () => {
     const kv = createMemoryKV();
     const botToken = '557:USERNAME';
-    const env = { TOPIC_MAP: kv, BOT_TOKEN: botToken, ADMIN_IDS: '10001' };
+    const env = { ...visitorBindings(kv), BOT_TOKEN: botToken, ADMIN_IDS: '10001' };
     const { calls, fetchMock } = mockTg();
     const putSpy = vi.spyOn(kv, 'put');
 
@@ -2565,7 +2567,7 @@ describe('Mini App in-panel visitor chat log, direct text/photo reply & recall',
     const kv = createMemoryKV();
     const botToken = '999111:CHAT_DRAWER_TOKEN';
     const env = {
-      TOPIC_MAP: kv,
+      ...visitorBindings(kv),
       BOT_TOKEN: botToken,
       ADMIN_IDS: '10001',
       SUPERGROUP_ID: '-100888777',
@@ -2774,6 +2776,88 @@ describe('Mini App in-panel visitor chat log, direct text/photo reply & recall',
       expect(tgCalls.some((c) => c.method === 'sendPhoto')).toBe(false);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+});
+
+
+describe('Visitor archive and directory regressions', () => {
+  it('archives simultaneous messages once and recalls without overwriting a concurrent arrival', async () => {
+    const env = visitorBindings(createMemoryKV());
+    const record = (id, sender, msg) => recordVisitorExchange(env, '81', msg, { sender, pmMessageId: id });
+    const photo = { photo: [{ file_id: 'photo1' }], caption: 'look' };
+    await Promise.all([record(41, 'visitor', { text: 'hello' }), record(42, 'visitor', photo),
+      record(43, 'admin', { text: 'reply', message_id: 501 }), record(42, 'visitor', photo)]);
+    expect((await getVisitorHistory(env, '81')).messages.map(m => m.pmMessageId).sort()).toEqual([41, 42, 43]);
+    expect(await getVisitorDetail(env, '81')).toMatchObject({ msg_count: 3, photo_count: 1 });
+    await recallAdminVisitorMessage(env, '81', 501, async () => {
+      await record(44, 'visitor', { text: 'another message' });
+    });
+    const remaining = await getVisitorHistory(env, '81');
+    expect(remaining.messages.map(m => m.pmMessageId).sort()).toEqual([41, 42, 44]);
+  });
+
+  it('migrates every KV page, including legacy banned-only records, before searching or counting', async () => {
+    const kv = createMemoryKV();
+    const env = visitorBindings(kv);
+    await kv.put('visitors:migrated', '1');
+    await kv.put('visitors:banned_migrated', '1');
+    for (let i = 1; i <= 515; i++) {
+      await kv.put('user:' + i, JSON.stringify({ first_name: 'Visitor ' + i }));
+    }
+    await kv.put('banned:999', '1');
+    const result = await listVisitors(env, { search: 'Visitor 515' });
+    expect(result.stats).toMatchObject({ total: 516, banned: 1 });
+    expect(result.items.map(v => v.userId)).toEqual(['515']);
+    expect((await listVisitors(env, { filter: 'banned' })).items[0].userId).toBe('999');
+    const lastPage = await listVisitors(env, { limit: 80, offset: 480 });
+    expect(lastPage.items).toHaveLength(36);
+    expect(lastPage.nextOffset).toBeNull();
+  });
+
+  it('reports delivery and recovers the archive without sending to Telegram twice', async () => {
+    const kv = createMemoryKV();
+    const env = { ...visitorBindings(kv), BOT_TOKEN: 'local' };
+    const namespace = env.VISITOR_STORE;
+    let failArchive = true;
+    env.VISITOR_STORE = { ...namespace, get: id => ({
+      async fetch(url, init) {
+        if (failArchive && JSON.parse(init.body).op === 'append') return new Response(null, { status: 503 });
+        return namespace.get(id).fetch(url, init);
+      },
+    }) };
+    const sent = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ok: true, result: { message_id: 90 } }));
+    try {
+      const reply = await sendAdminDirectVisitorReply(env, 'https://panel.example', '12', { text: 'hi' });
+      expect(reply.delivery).toMatchObject({ pmMessageId: 90, archive: 'pending' });
+      failArchive = false;
+      await Promise.all([getVisitorHistory(env, '12'), getVisitorHistory(env, '12')]);
+      const history = await getVisitorHistory(env, '12');
+      expect(history.messages.map(m => m.text)).toEqual(['hi']);
+      expect((await getVisitorDetail(env, '12')).msg_count).toBe(1);
+      expect((await kv.list({ prefix: 'pending-archive:' })).keys).toHaveLength(0);
+      expect(sent).toHaveBeenCalledTimes(1);
+    } finally { sent.mockRestore(); }
+  });
+
+  it('imports old archive entries on first use, preserves their IDs, and keeps a cleared archive empty', async () => {
+    const kv = createMemoryKV();
+    const env = visitorBindings(kv);
+    const oldMessage = { id: 'old-bubble', sender: 'admin', pmMessageId: 101, text: 'before upgrade' };
+    await kv.put('user:800', JSON.stringify({ msg_count: 1, admin_msg_count: 1, visitor_msg_count: 0 }));
+    await kv.put('history:800', JSON.stringify({ messages: [oldMessage], photos: [], links: [],
+      pmMessageIds: [{ id: 101, sender: 'admin' }] }));
+    await recordVisitorExchange(env, '800', { text: 'before upgrade' }, { pmMessageId: 101, sender: 'admin' });
+    expect((await getVisitorHistory(env, '800')).messages).toEqual([oldMessage]);
+    await clearVisitorHistory(env, '800');
+    expect((await getVisitorHistory(env, '800')).messages).toEqual([]);
+    expect((await getVisitorDetail(env, '800')).msg_count).toBe(0);
+  });
+
+  it('requires a configured webhook secret on both update endpoints', async () => {
+    for (const path of ['/', '/webhook']) {
+      const res = await worker.fetch(new Request('https://panel.example' + path, { method: 'POST' }), {});
+      expect(res.status).toBe(503);
     }
   });
 });

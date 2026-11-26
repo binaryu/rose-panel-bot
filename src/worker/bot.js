@@ -1,3 +1,4 @@
+import { visitorStore } from './visitor-store.js';
 // Telegram Webhook Handler:
 // 1. Bidirectional Anti-Spam PM Bot with Forum Topics (compatible with telegram_private_chatbot)
 // 2. 3-Mode Verification: Emoji Odd-One-Out/Pick (0-latency) | Local Quiz | Cloudflare Turnstile Strict Mode + Cooldown
@@ -34,8 +35,9 @@ import {
   formatDisplayName,
   getVisitorDetail,
   recallAdminVisitorMessage,
-  recordVisitorExchange,
+  archiveDeliveredExchange,
   upsertVisitorProfile,
+  visitorIdentity,
 } from './visitors.js';
 
 const LOCAL_QUESTIONS = [
@@ -410,10 +412,7 @@ function buildVisitorModerationKeyboard(env, requestOrigin, detail) {
 
 async function checkRateLimit(env, key, limit = 40, windowSec = 60) {
   if (!env.TOPIC_MAP) return true;
-  const count = Number((await env.TOPIC_MAP.get(key)) || 0);
-  if (count >= limit) return false;
-  await env.TOPIC_MAP.put(key, String(count + 1), { expirationTtl: windowSec });
-  return true;
+  return visitorStore(env, 'rate', { uid: key.split(':').pop(), key, windowSec, limit });
 }
 
 async function extractStickersFromMessage(env, msg) {
@@ -510,35 +509,17 @@ async function ensureVisitorTopic(env, requestOrigin, tgUser, preview = '') {
   }
 
   const uid = String(tgUser.id);
-  const existing = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
-
-  if (existing?.thread_id) {
-    await env.TOPIC_MAP.put(`thread:${existing.thread_id}`, uid);
-    return { threadId: existing.thread_id, isNew: false };
-  }
-
   const baseName = formatDisplayName({ ...tgUser, userId: uid }).slice(0, 32);
-  const title = `${baseName} [${uid}]`.slice(0, 120);
-  const created = await tgCall(env, 'createForumTopic', {
-    chat_id: supergroupId,
-    name: title,
-    icon_color: 16478047, // 0xFB6F5F soft coral-rose topic icon color
-  });
-
-  const threadId = created.result.message_thread_id;
-  await upsertVisitorProfile(env, tgUser, {
-    threadId,
-    closed: false,
-    lastPreview: preview,
-  });
-  await env.TOPIC_MAP.put(`thread:${threadId}`, uid);
-
-  const detail = await getVisitorDetail(env, uid, supergroupId);
-  if (detail) {
-    await sendVisitorCardMessage(env, supergroupId, threadId, requestOrigin, detail);
+  const topic = await visitorStore(env, 'topic', { uid, group: supergroupId,
+    title: `${baseName} [${uid}]`.slice(0, 120), identity: visitorIdentity(tgUser), preview });
+  if (topic.isNew) {
+    const detail = await getVisitorDetail(env, uid, supergroupId);
+    if (detail) {
+      await sendVisitorCardMessage(env, supergroupId, topic.threadId, requestOrigin, detail)
+        .catch(err => console.error('Could not post topic welcome card', err.message));
+    }
   }
-
-  return { threadId, isNew: true };
+  return topic;
 }
 
 export function matchKeywordReply(text, rules = []) {
@@ -575,11 +556,11 @@ async function forwardMessageToTopic(env, requestOrigin, msg) {
   const user = msg.from;
   const uid = String(user.id);
   const preview = previewTextOfMessage(msg);
-  await upsertVisitorProfile(env, user, { incrementMsg: false, lastPreview: preview });
+  let copied;
 
   let { threadId } = await ensureVisitorTopic(env, requestOrigin, user, preview);
   try {
-    await tgCall(env, 'copyMessage', {
+    copied = await tgCall(env, 'copyMessage', {
       chat_id: supergroupId,
       message_thread_id: threadId,
       from_chat_id: msg.chat.id,
@@ -587,12 +568,10 @@ async function forwardMessageToTopic(env, requestOrigin, msg) {
     });
   } catch (err) {
     if (/thread not found|topic_deleted|message thread not found/i.test(String(err.message))) {
-      const rec = (await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, {})) || {};
-      delete rec.thread_id;
-      await safePutJSON(env.TOPIC_MAP, `user:${uid}`, rec);
+      await visitorStore(env, 'forgetThread', { uid, threadId });
       await env.TOPIC_MAP.delete(`thread:${threadId}`);
       ({ threadId } = await ensureVisitorTopic(env, requestOrigin, user, preview));
-      await tgCall(env, 'copyMessage', {
+      copied = await tgCall(env, 'copyMessage', {
         chat_id: supergroupId,
         message_thread_id: threadId,
         from_chat_id: msg.chat.id,
@@ -603,12 +582,13 @@ async function forwardMessageToTopic(env, requestOrigin, msg) {
     }
   }
 
-  await recordVisitorExchange(env, uid, msg, {
+  await archiveDeliveredExchange(env, uid, msg, {
     sender: 'visitor',
     pmMessageId: msg.message_id,
+    topicMessageId: copied?.result?.message_id,
     incrementCount: true,
     preview,
-  }).catch(() => {});
+  });
 
   return { supergroupId, threadId };
 }
@@ -1262,12 +1242,12 @@ async function handleAdminSupergroupMessage(env, requestOrigin, msg, config) {
       from_chat_id: msg.chat.id,
       message_id: msg.message_id,
     });
-    await recordVisitorExchange(env, targetUid, msg, {
+    await archiveDeliveredExchange(env, targetUid, msg, {
       sender: 'admin',
       pmMessageId: copied?.result?.message_id || null,
       incrementCount: true,
       preview: previewTextOfMessage(msg),
-    }).catch(() => {});
+    });
   } catch (err) {
     await tgCall(env, 'sendMessage', {
       chat_id: msg.chat.id,
@@ -2057,7 +2037,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
             return;
           }
 
-          const recForStart = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
+          const recForStart = await visitorStore(env, 'profile', { uid });
           if (config.pmBot.enableCasCheck !== false && !recForStart?.casExempt) {
             const cas = await checkCasBlacklist(env, uid);
             if (cas.isSpammer) {
@@ -2109,7 +2089,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
     const allowed = await checkRateLimit(env, `rl:msg:${uid}`, 40, 60);
     if (!allowed) return;
 
-    const rec = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
+    const rec = await visitorStore(env, 'profile', { uid });
     if (rec?.closed) {
       await tgCall(env, 'sendMessage', {
         chat_id: msg.chat.id,
@@ -2422,17 +2402,11 @@ export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid,
     throw new Error(`发送失败（对方可能已停用或拉黑机器人）：${err.message}`);
   }
 
-  const rec = (await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, { userId: uid })) || { userId: uid };
-  if (rec.closed) {
-    rec.closed = false;
-    await safePutJSON(env.TOPIC_MAP, `user:${uid}`, rec);
-  }
-
-  // Silently mirror into the Admin Forum Supergroup Topic if bound
   let topicMsgId = null;
   const supergroupId = await resolveSupergroupId(env);
   if (supergroupId) {
     try {
+      const rec = await visitorStore(env, 'profile', { uid }) || {};
       const preview = photoFile ? rawText.slice(0, 80) || '[图片]' : rawText.slice(0, 80);
       let { threadId } = await ensureVisitorTopic(
         env,
@@ -2470,9 +2444,7 @@ export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid,
         topicMsgId = mirrored?.result?.message_id || null;
       } catch (topicErr) {
         if (/thread not found|topic_deleted|message thread not found/i.test(String(topicErr.message))) {
-          const latestRec = (await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, {})) || {};
-          delete latestRec.thread_id;
-          await safePutJSON(env.TOPIC_MAP, `user:${uid}`, latestRec);
+          await visitorStore(env, 'forgetThread', { uid, threadId });
           await env.TOPIC_MAP.delete(`thread:${threadId}`);
           ({ threadId } = await ensureVisitorTopic(
             env,
@@ -2501,17 +2473,20 @@ export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid,
     photo: Array.isArray(sentPm?.photo) ? sentPm.photo : null,
   };
 
-  const exchanged = await recordVisitorExchange(env, uid, syntheticMsg, {
+  const exchanged = await archiveDeliveredExchange(env, uid, syntheticMsg, {
+    reopen: true,
     sender: 'admin',
     pmMessageId: sentPm?.message_id || null,
     incrementCount: true,
     preview: previewTextOfMessage(syntheticMsg),
   });
 
-  const visitor = await getVisitorDetail(env, uid, supergroupId);
+  const visitor = await getVisitorDetail(env, uid, supergroupId).catch(() => null);
   return {
     visitor,
-    message: exchanged?.message || null,
+    delivery: { pmMessageId: sentPm?.message_id, archive: exchanged.status,
+      mirror: !supergroupId ? 'disabled' : topicMsgId ? 'sent' : 'failed' },
+    message: exchanged.message || null,
   };
 }
 
